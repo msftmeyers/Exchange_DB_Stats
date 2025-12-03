@@ -1,7 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Script to export all DB and Disk size statistics to a csv and sending a html-based mail report (can be opt out).
-    This csv output can be used for Excel import, Exchange storage growth reviews, move-mailbox actions and sizing forecasts.
+    Script to export all Exchange Mailbox Databases statistics and corresponding disk/volume sizes to a csv and sending a
+    html-based mail report (can be opt out). The csv files can be used for bulk mailbox moves and finally recreating an empty
+    database with a new default edb file and a resetted log file stream.
+
+.DESCRIPTION
+    This script exports all important informations of all Exchange Mailbox databases in this organization. Based on all thresholds
+    in settings.cfg file, it will show critical volumes or databases in different colors. Additionally it will create one or more
+    csv files, one with ALL databases, one with all critical databases exceeding one or more thresholds and one with all staging databases
+    which habe all values below the staging thresholds. Staging databases are used as destination databases for bulk mailbox moves
+    for cleaning up overloaded databases (use exchange_DBredistribute.ps1) to finally re-create DB and LOG files (use exchange_DBrecreate.ps1)
 
 .PARAMETER NoMail
     <optional> An email report will NOT be sent
@@ -9,23 +17,23 @@
 .EXAMPLE
     .\exchange_DBstats.ps1 [-NoMail]
 
-.VERSIONS
+.NOTES
+    Steffen Meyer
+    Cloud Solution Architect
+    Microsoft Deutschland GmbH
+
     V1.0 03.06.2025 - Initial Version
     V1.1 04.06.2025 - Change archive collection method to save a lot of time
     V1.2 05.06.2025 - no parameter CSVFileName anymore
     V1.3 05.06.2025 - take into account of UNLIMITED quotas
-    V1.5 15.07.2025 - -in instead of -eq, Archive count corrected
+    V1.5 15.07.2025 - in instead of eq, Archive count corrected
     V1.6 29.07.2025 - adding SUM line
     V1.7 30.07.2025 - changed HTML code, bold TOTAL line
     V2.0 23.09.2025 - collecting disk sizes to be compared with disk thresholds, added table of critical disks and/or dbs, if there are some, so move-mailbox sources can be found easily
     V2.1 24.09.2025 - Adding CriticalCsvFile, if there are critical disks or databases found (based on critical thresholds in settings.cfg)
     V2.2 25.09.2025 - Adding StagingCsvFile with all possible destination databases for mailbox moves/distributions, based on staging thresholds in settings.cfg (if there are "special" separate dbs, you need to exclude these dbs manually from CSV before moving.)
     V2.3 29.10.2025 - Adding volume size reporting support for operating systems "Windows Server 2012R2" and older
-
-.AUTHOR/COPYRIGHT:
-    Steffen Meyer
-    Cloud Solution Architect
-    Microsoft Deutschland GmbH
+    V2.4 03.12.2025 - add descriptions and making sure to always create a -->staging<-- csv file/attachment
 #>
 
 [CmdletBinding()]
@@ -34,7 +42,7 @@ Param(
      [switch]$NoMail
      )
 
-$version = "V2.3_29.10.2025"
+$version = "V2.4_02.12.2025"
 
 $now = Get-Date -Format G
 
@@ -94,13 +102,14 @@ Write-Host   "This report collects all important informations of all Exchange Da
 Write-Host   "organization, e.g. where it is currently mounted, Disk sizes, Disk types, DB sizes, " -foregroundcolor green
 Write-Host   "DB whitespaces (root tables), Mailbox counts, Archive counts, DB quotas, paths,     " -foregroundcolor green
 Write-Host   "circular logging and more to a common *.csv-file. Additionally, it sends an HTML-   " -ForegroundColor green
-Write-Host   "based email report (can be prevented) with all important numbers.                   " -ForegroundColor green
+Write-Host   "based email report (can be opt out) with all important numbers.                     " -ForegroundColor green
 Write-Host "`nBased on thresholds in settings.cfg config file, critical and warnings are high-    " -ForegroundColor green
 Write-Host   "lighted in HTML report. Additionally and also based on your thresholds and values,  " -ForegroundColor green
-Write-Host   "one or more attachments are added to the mail report.                               " -ForegroundColor green
+Write-Host   "one or more attachments are added to the mail report and stored in script path.     " -ForegroundColor green
 Write-Host   "You can easily use these attachments to find critical disks/databases and also      " -ForegroundColor green
 Write-Host   "staging/destination databases for emptying heavily loaded databases into others     " -ForegroundColor green
-Write-Host   "by using Migration Batches or Move-Requests.                                        " -ForegroundColor green 
+Write-Host   "by using Migration Batches or Move-Requests (using exchange_DBredistribute.ps1.     " -ForegroundColor green
+Write-Host   "Finally, you can re-create this empty database(s) using exchange_DBrecreate.ps1.    " -ForegroundColor green
 Write-Host   "------------------------------------------------------------------------------------" -foregroundcolor green
 
 Write-Host "`nScript version: $version"
@@ -182,7 +191,7 @@ $Warn = "WARNING"
 $Fail = "CRITICAL"
 $Info = "SWITCHED"
 
-#Start script
+#START SCRIPT
 
 #Check if Exchange SnapIn is available and load it
 if (!(Get-PSSession).ConfigurationName -eq "Microsoft.Exchange")
@@ -242,6 +251,7 @@ Write-Host "`nWe found $($DBCount) databases..." -ForegroundColor White
 $Results = @()
 $CritResults = @()
 $StagResults = @()
+$Attachments = @()
 $Count = 0
 $DBSizeTotalInGB = $null
 $WhiteSpaceTotalInGB = $null
@@ -281,13 +291,13 @@ foreach ($Database in $Databases)
         
         $Folder = Split-Path $EDBFilePath -Parent
 
-        $os = (Get-CimInstance Win32_OperatingSystem).version
-        $osVersion = [version]$os
+        $OS = (Get-CimInstance Win32_OperatingSystem).version
+        $OSVersion = [version]$OS
 
         try
         {
             #Windows Server 2012R2 and older
-            if ($osversion.Major -le 6)
+            if ($OSVersion.Major -le 6)
             {
                 $clusvols = (Get-Volume -FilePath $Folder -ErrorAction Stop).ObjectId
             }
@@ -301,17 +311,17 @@ foreach ($Database in $Databases)
             {
                 $clusvol = $clusvol.replace('\', '\\')
 
-                if (Get-CimInstance -ClassName Win32_Volume -ComputerName $database.MountedOnServer -Filter "DeviceID='$clusvol'")
+                if (Get-CimInstance -ClassName Win32_Volume -ComputerName $Database.MountedOnServer -Filter "DeviceID='$clusvol'")
                 {
                     [PSCustomObject]@{
-                    Vol = Get-CimInstance -ClassName Win32_Volume -ComputerName $database.MountedOnServer -Filter "DeviceID='$clusvol'" -ErrorAction Stop
+                    Vol = Get-CimInstance -ClassName Win32_Volume -ComputerName $Database.MountedOnServer -Filter "DeviceID='$clusvol'" -ErrorAction Stop
                     }
                 }
             }
         }
         catch
         {
-        Write-Host "`nWe couldn't collect disk values for disk ""$root"" ($($database.name)) on server $($MountedOn)." -ForegroundColor Red
+        Write-Host "`nWe couldn't collect disk values for disk ""$root"" ($($Database.name)) on server $($MountedOn)." -ForegroundColor Red
         }
     }
         
@@ -332,11 +342,11 @@ foreach ($Database in $Databases)
     #Count Mailboxes
     try
     {
-        $MBX = (Get-Mailbox -resultsize unlimited -database $database.name -ErrorAction Stop -WarningAction SilentlyContinue).count
+        $MBX = (Get-Mailbox -resultsize unlimited -database $Database.name -ErrorAction Stop -WarningAction SilentlyContinue).count
     }
     catch
     {
-        Write-Host "`nWe couldn't collect Mailboxes for database $($database.name)."
+        Write-Host "`nWe couldn't collect Mailboxes for database $($Database.name)."
     }
     
     #Count archive mailboxes per DB
@@ -354,11 +364,11 @@ foreach ($Database in $Databases)
     #Public Folder mailboxes per DB
     try
     {
-        $PFMBX = (Get-Mailbox -resultsize unlimited -publicfolder -database $database.name -ErrorAction Stop -WarningAction SilentlyContinue).count
+        $PFMBX = (Get-Mailbox -resultsize unlimited -publicfolder -database $Database.name -ErrorAction Stop -WarningAction SilentlyContinue).count
     }
     catch
     {
-        Write-Host "`nWe couldn't collect PublicFolder mailboxes for database $($database.name)."
+        Write-Host "`nWe couldn't collect PublicFolder mailboxes for database $($Database.name)."
     }
     
     #Sum all mailboxes
@@ -428,20 +438,27 @@ foreach ($Database in $Databases)
 }
 Write-Progress -Activity $Activity -Completed
 
-#Export to CSVFiles
-try
+#Export ALL databases to a CSVFile
+if ($Results)
 {
-    $Results | Export-Csv -Path $OutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
+    try
+    {
+        $Results | Export-Csv -Path $OutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
 
-    $Attachments = @($OutputFile)
-    Write-Host "`nAll Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($OutputFile)""." -ForegroundColor Green
+        $Attachments += $OutputFile
+        Write-Host "`nNOTICE: All Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($OutputFile)""." -ForegroundColor Green
+    }
+    catch
+    {
+        Write-Host "`nNOTICE: All Exchange Disk(s) & Database(s) statistics couldn't be exported to ""$($OutputFile)""." -ForegroundColor Red
+    }
 }
-catch
+else
 {
-    Write-Host "`nAll Exchange Disk(s) & Database(s) statistics couldn't be exported to ""$($OutputFile)""." -ForegroundColor Red
+    Write-Host "`nNOTICE: We couldn't export any information of at least one Exchange database in this organization, verify and re-run this script." -ForegroundColor Red
 }
 
-#if there are critical results, create a separate CritCSVFile and staging StagingCSVFile
+#If there are critical results, create a separate CritCSVFile
 if ($CritResults)
 {
     try
@@ -449,25 +466,32 @@ if ($CritResults)
         $CritResults | Export-Csv -Path $CritOutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
 
         $Attachments += $CritOutputFile
-        Write-Host "`nCritical Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($CritOutputFile)""." -ForegroundColor Green
-
-        if ($StagResults)
-        {
-            $StagResults | Export-Csv -Path $StagOutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
-
-            $Attachments += $StagOutputFile
-            Write-Host "`nStaging Exchange Database(s) were successfully exported to ""$($StagOutputFile)""." -ForegroundColor Green
-        }
-        else
-        {
-            Write-Host "`nWe could't find any Staging Exchange Database(s) with values below your thresholds in settings.cfg." -ForegroundColor Red
-        }
-
+        Write-Host "NOTICE: Critical Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($CritOutputFile)""." -ForegroundColor Green
     }
     catch
     {
-        Write-Host "`nCritical Exchange Disk(s) & Database(s) statistics couldn't be exported." -ForegroundColor Red
+        Write-Host "NOTICE: Critical Exchange Disk(s) & Database(s) statistics couldn't be exported." -ForegroundColor Red
     }
+}
+
+#If there are staging results, create a separate StagingCSVFile
+if ($StagResults)
+{
+    try
+    {
+        $StagResults | Export-Csv -Path $StagOutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
+
+        $Attachments += $StagOutputFile
+        Write-Host "NOTICE: Staging Exchange Database(s) were successfully exported to ""$($StagOutputFile)""." -ForegroundColor Green
+    }
+    catch
+    {
+        Write-Host "NOTICE: A list of Staging Database(s) with values below your thresholds in settings.cfg couldn't be exported." -ForegroundColor Red
+    }
+}
+else
+{
+    Write-Host "NOTICE: We could't find any Staging Database(s) with values below your staging thresholds in settings.cfg." -ForegroundColor Red
 }
 
 #Adding SUM line for HTML Output
@@ -538,4 +562,4 @@ else
 {
     Write-Host "`nNOTICE: An email report wasn't sent (Parameter -NoMail)." -ForegroundColor Yellow
 }
-#END
+#END SCRIPT
