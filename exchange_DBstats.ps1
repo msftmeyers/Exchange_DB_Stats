@@ -34,17 +34,20 @@
     V2.2 25.09.2025 - Adding StagingCsvFile with all possible destination databases for mailbox moves/distributions, based on staging thresholds in settings.cfg (if there are "special" separate dbs, you need to exclude these dbs manually from CSV before moving.)
     V2.3 29.10.2025 - Adding volume size reporting support for operating systems "Windows Server 2012R2" and older
     V2.4 03.12.2025 - add descriptions and making sure to always create a -->staging<-- csv file/attachment
+    V2.5 21.12.2026 - Add DAGFilter
 #>
 
 [CmdletBinding()]
 Param(
-     [parameter(Position=0,HelpMessage='No MailReport')]
+     [parameter(Mandatory=1,Position=0,HelpMessage='Name of the settings file')]
+     [string]$ConfigFile="settings.cfg",
+     [parameter(Mandatory=0,Position=1,HelpMessage='No MailReport')]
      [switch]$NoMail
      )
 
-$version = "V2.4_02.12.2025"
+$version = "V2.5_21.12.2026"
 
-$now = Get-Date -Format G
+$now = Get-Date
 
 Function Set-HighlightErrors
 {
@@ -88,14 +91,7 @@ Function Set-HighlightErrors
     }
 }
 
-try
-{
-    $ScriptPath = Split-Path -parent $MyInvocation.MyCommand.Path -ErrorAction Stop
-}
-catch
-{
-    Write-Host "`nDo not forget to save the script!" -ForegroundColor Red
-}
+$ScriptPath = $PSScriptRoot
 
 Write-Host "`n------------------------------------------------------------------------------------" -foregroundcolor green
 Write-Host   "This report collects all important informations of all Exchange Databases in this   " -foregroundcolor green
@@ -113,22 +109,27 @@ Write-Host   "Finally, you can re-create this empty database(s) using exchange_D
 Write-Host   "------------------------------------------------------------------------------------" -foregroundcolor green
 
 Write-Host "`nScript version: $version"
-Write-Host   "Script started: $now"
+Write-Host   "Script started: $(Get-Date $now -Format "dd.MM.yyyy HH:mm")"
 
-#settings.cfg
-if (Test-Path -Path "$ScriptPath\settings.cfg")
+#ConfigFile (settings.cfg)
+$ConfigFile = $ConfigFile -replace '^\.\\', ''
+
+if (Test-Path -Path "$ScriptPath\$($ConfigFile)")
 {
-    $Config = Get-Content -Path "$ScriptPath\settings.cfg"
+    $Config = Get-Content -Path "$ScriptPath\$($ConfigFile)"
 }
 else
 {
-    Write-Host "`nThe required file SETTINGS.CFG is missing. Add the file to ensure a working SCRIPT/MAIL REPORT." -ForegroundColor Magenta
+    Write-Host "`nWARNING: The required file $($ConfigFile) is missing. Add the file to ensure a working SCRIPT/MAIL REPORT." -ForegroundColor Yellow
     Return
 }
 
 #Company/Environmentname
 $Company = ($config | Where-Object {$_.StartsWith("Company")}).split('=',2)[1]
-    
+
+#DAG Filter
+$DAGList = ($config | Where-Object {$_.StartsWith("DAGFilter")}).split('=',2)[1]
+
 #Thresholds for Highlighting
 $CritFreeSpace = ($config | Where-Object {$_.StartsWith("CriticalFreeSpaceinGB")}).split('=',2)[1]
 $WarnFreeSpace = ($config | Where-Object {$_.StartsWith("WarningFreeSpaceinGB")}).split('=',2)[1]
@@ -194,58 +195,72 @@ $Info = "SWITCHED"
 #START SCRIPT
 
 #Check if Exchange SnapIn is available and load it
-if (!(Get-PSSession).ConfigurationName -eq "Microsoft.Exchange")
+$SnapIn = "Microsoft.Exchange.Management.PowerShell.SnapIn"
+
+if (!(Get-PSSession | Where-Object ConfigurationName -contains "Microsoft.Exchange"))
 {
-    if ((Get-PSSnapin -Registered).name -contains "Microsoft.Exchange.Management.PowerShell.SnapIn")
+    if (Get-PSSnapin -Name $SnapIn -Registered -ErrorAction SilentlyContinue)
     {
         Write-Host "`nLoading the Exchange Powershell SnapIn..." -ForegroundColor Yellow
-        Add-PSSnapin Microsoft.Exchange.Management.PowerShell.SnapIn -ErrorAction SilentlyContinue
+        Add-PSSnapin $SnapIn -ErrorAction SilentlyContinue
         . $env:ExchangeInstallPath\bin\RemoteExchange.ps1
         Connect-ExchangeServer -auto -AllowClobber
     }
     else
     {
-        Write-Host "`nExchange Management Tools are not installed. Run the script on a different machine." -ForegroundColor Red
+        Write-Host "`nERROR: Exchange Management Tools are not installed. Run the script on a different machine." -ForegroundColor Red
         Return
     }
 }
 
 #Detect, where the script is executed
-if (!(Get-ExchangeServer -Identity $env:COMPUTERNAME -ErrorAction SilentlyContinue))
+if (!(Get-ExchangeServer -Identity $env:COMPUTERNAME -ErrorAction SilentlyContinue).serverrole -eq "Mailbox")
 {
-    Write-Host "`nATTENTION: Script is executed on a non-Exchangeserver..." -ForegroundColor Cyan
+    Write-Host "`nNOTICE: Script is executed on a non-Exchangeserver..." -ForegroundColor Cyan
 }
+
+#DAGFilter
+if ($DAGList)
+{
+    $DAGs = $DAGList | foreach {$_ -split ","}
+    Write-Host "`nWARNING: DAG Filter active!" -ForegroundColor Yellow
+    Write-Host "Filtered DAG(s): $DAGList"
+}
+
+#Fetching databases
+Write-Host "`nNOTICE: Fetching all Databases..." -foregroundcolor Cyan
+if ($DAGs)
+{
+    $Databases = Get-MailboxDatabase -status | Where-Object MasterServerOrAvailabilityGroup -in $DAGs | Sort-Object name
+}
+else
+{
+    $Databases = Get-MailboxDatabase -status | Sort-Object name
+}
+
+Write-Host "We found $($Databases.Count) Database(s)." -ForegroundColor White
 
 #Fetching Archives
 $Archives = $null
-Set-ADServerSettings -viewentireforest $true
+Set-ADServerSettings -ViewEntireForest $True
 
-Write-Host "`nFetching all ARCHIVE mailboxes directly at the beginning (to save time), but this may take a while..." -foregroundcolor Cyan
+Write-Host "`nNOTICE: Fetching all ARCHIVE mailboxes directly at the beginning (to save time), but this may take a while..." -foregroundcolor Cyan
 
-#Define special types of mailboxes (Archives)
-$types = "-Archive"
-
-ForEach ($type in $types)
+try
 {
-    try
-    {
-        $Archives += Invoke-Expression "Get-Mailbox $type -resultsize unlimited -ignoredefaultscope -ErrorAction Stop -WarningAction SilentlyContinue"
-    }
-    catch
-    {
-        Write-Host "We found no mailboxes with parameter $($type -replace ('-','')).`n" -ForegroundColor Red
-    }
+    $Archives = Get-Mailbox -Archive -resultsize unlimited -ignoredefaultscope -ErrorAction Stop -WarningAction SilentlyContinue
 }
-Write-Host "`nWe found $(($Archives).count) archives..." -ForegroundColor White
+catch
+{
+    Write-Host "ERROR: There was a problem searching for ARCHIVE mailboxes, please review and re-run the script.`n" -ForegroundColor Red
+}
 
-#Fetching databases
-Write-Host "`nFetching all databases..." -foregroundcolor Cyan
-$Databases = Get-MailboxDatabase -status | sort name
+Write-Host "We found $(($Archives).count) Archive mailboxe(s)." -ForegroundColor White
+
+Write-Host "`nNOTICE: Fetching all important numbers and statistics for databases..." -foregroundcolo Cyan
 
 #Counter for Progressbar
 $DBCount = ($Databases).count
-
-Write-Host "`nWe found $($DBCount) databases..." -ForegroundColor White
 
 #Collecting DB stats
 $Results = @()
@@ -321,7 +336,7 @@ foreach ($Database in $Databases)
         }
         catch
         {
-        Write-Host "`nWe couldn't collect disk values for disk ""$root"" ($($Database.name)) on server $($MountedOn)." -ForegroundColor Red
+        Write-Host "`nERROR: We couldn't collect disk values for disk ""$root"" ($($Database.name)) on server $($MountedOn)." -ForegroundColor Red
         }
     }
         
@@ -346,7 +361,7 @@ foreach ($Database in $Databases)
     }
     catch
     {
-        Write-Host "`nWe couldn't collect Mailboxes for database $($Database.name)."
+        Write-Host "`nERROR: We couldn't collect Mailboxes for database $($Database.name)." -ForegroundColor Red
     }
     
     #Count archive mailboxes per DB
@@ -368,7 +383,7 @@ foreach ($Database in $Databases)
     }
     catch
     {
-        Write-Host "`nWe couldn't collect PublicFolder mailboxes for database $($Database.name)."
+        Write-Host "`nERROR: We couldn't collect PublicFolder mailboxes for database $($Database.name)." -ForegroundColor Red
     }
     
     #Sum all mailboxes
@@ -446,16 +461,16 @@ if ($Results)
         $Results | Export-Csv -Path $OutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
 
         $Attachments += $OutputFile
-        Write-Host "`nNOTICE: All Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($OutputFile)""." -ForegroundColor Green
+        Write-Host "`nINFO: All Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($OutputFile)""." -ForegroundColor Green
     }
     catch
     {
-        Write-Host "`nNOTICE: All Exchange Disk(s) & Database(s) statistics couldn't be exported to ""$($OutputFile)""." -ForegroundColor Red
+        Write-Host "`nERROR: All Exchange Disk(s) & Database(s) statistics couldn't be exported to ""$($OutputFile)""." -ForegroundColor Red
     }
 }
 else
 {
-    Write-Host "`nNOTICE: We couldn't export any information of at least one Exchange database in this organization, verify and re-run this script." -ForegroundColor Red
+    Write-Host "`nERROR: We couldn't export any information of at least one Exchange database in this organization, verify and re-run this script." -ForegroundColor Red
 }
 
 #If there are critical results, create a separate CritCSVFile
@@ -466,11 +481,11 @@ if ($CritResults)
         $CritResults | Export-Csv -Path $CritOutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
 
         $Attachments += $CritOutputFile
-        Write-Host "NOTICE: Critical Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($CritOutputFile)""." -ForegroundColor Green
+        Write-Host "INFO: Critical Exchange Disk(s) & Database(s) statistics were successfully exported to ""$($CritOutputFile)""." -ForegroundColor Green
     }
     catch
     {
-        Write-Host "NOTICE: Critical Exchange Disk(s) & Database(s) statistics couldn't be exported." -ForegroundColor Red
+        Write-Host "ERROR: Critical Exchange Disk(s) & Database(s) statistics couldn't be exported." -ForegroundColor Red
     }
 }
 
@@ -482,16 +497,16 @@ if ($StagResults)
         $StagResults | Export-Csv -Path $StagOutputFile -Encoding UTF8 -Delimiter ";" -NoTypeInformation -ErrorAction Stop
 
         $Attachments += $StagOutputFile
-        Write-Host "NOTICE: Staging Exchange Database(s) were successfully exported to ""$($StagOutputFile)""." -ForegroundColor Green
+        Write-Host "INFO: Staging Exchange Database(s) were successfully exported to ""$($StagOutputFile)""." -ForegroundColor Green
     }
     catch
     {
-        Write-Host "NOTICE: A list of Staging Database(s) with values below your thresholds in settings.cfg couldn't be exported." -ForegroundColor Red
+        Write-Host "ERROR: A list of Staging Database(s) with values below your thresholds in $($ConfigFile) couldn't be exported." -ForegroundColor Red
     }
 }
 else
 {
-    Write-Host "NOTICE: We could't find any Staging Database(s) with values below your staging thresholds in settings.cfg." -ForegroundColor Red
+    Write-Host "ERROR: We could't find any Staging Database(s) with values below your staging thresholds in $($ConfigFile)." -ForegroundColor Red
 }
 
 #Adding SUM line for HTML Output
@@ -518,7 +533,7 @@ if (!($NoMail))
             {
                 #Adding headline for "Critical disks and databases table"
                 $Mailbody += "<body>
-                <H3 align=""left""><font color=""#FFA500"">NOTICE: We could't find any Staging Exchange Database(s) with values below your thresholds in ""settings.cfg"".</H3></Body>"
+                <H3 align=""left""><font color=""#FFA500"">NOTICE: We could't find any Staging Exchange Database(s) with values below your thresholds in ""$($ConfigFile)"".</H3></Body>"
             }
         }
         else
@@ -555,11 +570,11 @@ if (!($NoMail))
     }
     catch
     {
-        Write-Host "`nNOTICE: Mail report couldn't be sent." -ForegroundColor Red
+        Write-Host "`nERROR: Mail report couldn't be sent." -ForegroundColor Red
     }
 }
 else
 {
-    Write-Host "`nNOTICE: An email report wasn't sent (Parameter -NoMail)." -ForegroundColor Yellow
+    Write-Host "`nWARNING: An email report wasn't sent (Parameter -NoMail)." -ForegroundColor Yellow
 }
 #END SCRIPT
